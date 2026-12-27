@@ -1,445 +1,443 @@
-//! path-monitor — SigmaOS path-monitor component
+//! path-monitor — filesystem change monitor for SigmaOS.
 //!
-//! Part of the SigmaOS multi-repository component ecosystem. This crate
-//! declares its interface in `COMPONENT.toml` (`provides` / `depends_on`).
+//! Polling-based watcher (inotify-free, works on any filesystem):
+//! builds a snapshot tree of `(size, mtime, kind)` per path, diffs
+//! consecutive snapshots, and reports Created / Modified / Deleted
+//! events. Symlinks are recorded but never followed.
+//!
+//! Inspired by `inotifywait`/`fswatch` but dependency-free: polling
+//! interval is configurable, events are deduplicated per scan, and
+//! output is line- or JSON-oriented for scripting.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-/// Errors raised by this component.
-#[derive(Debug, thiserror::Error)]
-pub enum ComponentError {
-    /// The requested operation is not supported by this component yet.
-    #[error("unsupported operation: {0}")]
-    Unsupported(&'static str),
-    /// A component with this name is already registered.
-    #[error("duplicate component: {0}")]
-    Duplicate(String),
-    /// A declared dependency is not present in the registry.
-    #[error("missing dependency '{dep}' required by '{component}'")]
-    MissingDependency {
-        /// The component that declared the dependency.
-        component: String,
-        /// The dependency name that could not be resolved.
-        dep: String,
-    },
-    /// The declared dependencies form a cycle and cannot be ordered.
-    #[error("dependency cycle detected involving '{0}'")]
-    DependencyCycle(String),
-    /// The named component is not registered.
-    #[error("unknown component: {0}")]
-    UnknownComponent(String),
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+/// What kind of filesystem object an entry is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Regular file.
+    File,
+    /// Directory.
+    Dir,
+    /// Symbolic link (target never followed).
+    Symlink,
+    /// Other (fifo, socket, device…).
+    Other,
 }
 
-/// Result alias for component operations.
-pub type ComponentResult<T> = Result<T, ComponentError>;
+/// Per-path state captured in a snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// File size in bytes (0 for dirs/symlinks).
+    pub size: u64,
+    /// Modification time.
+    pub mtime: SystemTime,
+    /// Entry kind.
+    pub kind: Kind,
+}
 
-/// The lifecycle contract every SigmaOS component fulfils.
+/// A point-in-time view of a path tree: absolute path → Entry.
 ///
-/// Depending on this trait (rather than a concrete type) is what lets the hub
-/// and other components treat any component polymorphically — interface
-/// segregation + dependency inversion in one place.
-pub trait ComponentLifecycle {
-    /// Initialise the component. Returns `Ok(())` once ready.
-    fn init(&mut self) -> ComponentResult<()>;
-    /// Run the component's primary operation.
-    fn run(&self) -> ComponentResult<()>;
-    /// Release resources. Must be idempotent and safe to call when not ready.
-    fn shutdown(&mut self) -> ComponentResult<()>;
-    /// Whether the component has completed [`ComponentLifecycle::init`].
-    fn is_ready(&self) -> bool;
+/// For a file watch the map has one entry; for a directory watch it
+/// contains every descendant (when `recursive`).
+pub type Snapshot = BTreeMap<PathBuf, Entry>;
+
+/// One detected change between two snapshots.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// Path appeared.
+    Created(PathBuf),
+    /// Path content/metadata changed (size or mtime differs).
+    Modified(PathBuf),
+    /// Path disappeared.
+    Deleted(PathBuf),
+    /// Kind changed (e.g. file → dir, file → symlink).
+    TypeChanged(PathBuf, Kind, Kind),
 }
 
-/// A handle to an initialised component instance.
-#[derive(Debug, Default, Clone)]
-pub struct Component {
-    initialised: bool,
-}
-
-impl Component {
-    /// Create a new, uninitialised component handle.
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
-impl ComponentLifecycle for Component {
-    fn init(&mut self) -> ComponentResult<()> {
-        self.initialised = true;
-        Ok(())
-    }
-
-    fn run(&self) -> ComponentResult<()> {
-        if !self.initialised {
-            return Err(ComponentError::Unsupported("not initialised"));
+impl Event {
+    /// Stable event-type name for output.
+    pub fn kind_str(&self) -> &'static str {
+        match self {
+            Self::Created(_) => "created",
+            Self::Modified(_) => "modified",
+            Self::Deleted(_) => "deleted",
+            Self::TypeChanged(..) => "typechanged",
         }
-        Ok(())
     }
 
-    fn shutdown(&mut self) -> ComponentResult<()> {
-        self.initialised = false;
-        Ok(())
-    }
-
-    fn is_ready(&self) -> bool {
-        self.initialised
+    /// The affected path.
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Created(p)
+            | Self::Modified(p)
+            | Self::Deleted(p)
+            | Self::TypeChanged(p, _, _) => p,
+        }
     }
 }
 
-/// Owns a set of [`ComponentLifecycle`] implementations and drives them in
-/// dependency order.
+/// Options controlling snapshot construction.
+#[derive(Debug, Clone)]
+pub struct WatchOpts {
+    /// Recurse into subdirectories.
+    pub recursive: bool,
+    /// Skip hidden entries (names starting with `.`).
+    pub skip_hidden: bool,
+    /// Substrings; any path containing one is excluded.
+    pub excludes: Vec<String>,
+}
+
+impl Default for WatchOpts {
+    fn default() -> Self {
+        Self {
+            recursive: true,
+            skip_hidden: false,
+            excludes: Vec::new(),
+        }
+    }
+}
+
+fn excluded(path: &Path, opts: &WatchOpts) -> bool {
+    let s = path.to_string_lossy();
+    opts.excludes.iter().any(|e| s.contains(e.as_str()))
+}
+
+fn entry_from_meta(md: &fs::Metadata) -> Entry {
+    let ft = md.file_type();
+    let kind = if ft.is_symlink() {
+        Kind::Symlink
+    } else if ft.is_dir() {
+        Kind::Dir
+    } else if ft.is_file() {
+        Kind::File
+    } else {
+        Kind::Other
+    };
+    Entry {
+        size: if kind == Kind::File { md.len() } else { 0 },
+        mtime: md.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+        kind,
+    }
+}
+
+/// Build a snapshot of `root` (file or directory).
 ///
-/// The registry only ever sees trait objects (`Box<dyn ComponentLifecycle>`),
-/// so any component — including components from other repositories — can be
-/// composed without the registry knowing their concrete types (dependency
-/// inversion). `init_all` topologically sorts by declared dependencies and
-/// `shutdown_all` tears down in reverse order; both fail fast on missing
-/// dependencies or cycles rather than booting a half-wired system.
-#[derive(Default)]
-pub struct ComponentRegistry {
-    /// name -> component instance
-    components: std::collections::BTreeMap<String, Box<dyn ComponentLifecycle>>,
-    /// name -> names this component declared it depends on
-    dependencies: std::collections::BTreeMap<String, Vec<String>>,
+/// Uses `symlink_metadata` throughout — symlinks are recorded as
+/// `Kind::Symlink` and never traversed. Unreadable entries are skipped
+/// rather than failing the whole scan.
+pub fn snapshot(root: &Path, opts: &WatchOpts) -> io::Result<Snapshot> {
+    let mut map = BTreeMap::new();
+    let md = fs::symlink_metadata(root)?;
+    let root_entry = entry_from_meta(&md);
+    map.insert(root.to_path_buf(), root_entry.clone());
+
+    if root_entry.kind != Kind::Dir {
+        return Ok(map);
+    }
+
+    // `recursive=false` scans exactly one level: children are recorded
+    // but their subtrees are never descended into.
+    let mut stack = vec![(root.to_path_buf(), opts.recursive)];
+    while let Some((dir, descend)) = stack.pop() {
+        let rd = match fs::read_dir(&dir) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        for item in rd.flatten() {
+            let p = item.path();
+            if opts.skip_hidden
+                && p.file_name()
+                    .map(|n| n.to_string_lossy().starts_with('.'))
+                    .unwrap_or(false)
+            {
+                continue;
+            }
+            if excluded(&p, opts) {
+                continue;
+            }
+            let Ok(md) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            let e = entry_from_meta(&md);
+            let is_dir = e.kind == Kind::Dir;
+            map.insert(p.clone(), e);
+            if is_dir && descend {
+                stack.push((p, true));
+            }
+        }
+    }
+    Ok(map)
 }
 
-impl ComponentRegistry {
-    /// Create an empty registry.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Register `component` under `name`.
-    ///
-    /// `depends_on` lists the *names* of other components that must be
-    /// initialised first. Dependencies may be registered after this call —
-    /// ordering is resolved lazily by [`ComponentRegistry::init_all`].
-    pub fn register(
-        &mut self,
-        name: impl Into<String>,
-        depends_on: &[&str],
-        component: impl ComponentLifecycle + 'static,
-    ) -> ComponentResult<()> {
-        let name = name.into();
-        if self.components.contains_key(&name) {
-            return Err(ComponentError::Duplicate(name));
-        }
-        self.dependencies.insert(
-            name.clone(),
-            depends_on.iter().map(|d| (*d).to_string()).collect(),
-        );
-        self.components.insert(name, Box::new(component));
-        Ok(())
-    }
-
-    /// Borrow a registered component by name.
-    pub fn get(&self, name: &str) -> Option<&dyn ComponentLifecycle> {
-        self.components.get(name).map(|c| c.as_ref())
-    }
-
-    /// Number of registered components.
-    pub fn len(&self) -> usize {
-        self.components.len()
-    }
-
-    /// Whether the registry is empty.
-    pub fn is_empty(&self) -> bool {
-        self.components.is_empty()
-    }
-
-    /// Compute dependency-safe init order via DFS with cycle detection.
-    fn init_order(&self) -> ComponentResult<Vec<String>> {
-        let mut order = Vec::with_capacity(self.components.len());
-        let mut state: std::collections::BTreeMap<&str, u8> =
-            std::collections::BTreeMap::new(); // 0=unvisited 1=in-stack 2=done
-
-        fn visit<'a>(
-            name: &'a str,
-            deps: &'a std::collections::BTreeMap<String, Vec<String>>,
-            state: &mut std::collections::BTreeMap<&'a str, u8>,
-            order: &mut Vec<String>,
-        ) -> ComponentResult<()> {
-            match state.get(name).copied().unwrap_or(0) {
-                2 => return Ok(()),
-                1 => return Err(ComponentError::DependencyCycle(name.to_string())),
-                _ => {}
+/// Diff two snapshots into a sorted event list (path order).
+pub fn diff(old: &Snapshot, new: &Snapshot) -> Vec<Event> {
+    let mut events = Vec::new();
+    for (p, ne) in new {
+        match old.get(p) {
+            None => events.push(Event::Created(p.clone())),
+            Some(oe) if oe.kind != ne.kind => {
+                events.push(Event::TypeChanged(p.clone(), oe.kind, ne.kind));
             }
-            state.insert(name, 1);
-            if let Some(list) = deps.get(name) {
-                for dep in list {
-                    if !deps.contains_key(dep) {
-                        return Err(ComponentError::MissingDependency {
-                            component: name.to_string(),
-                            dep: dep.clone(),
-                        });
-                    }
-                    visit(dep, deps, state, order)?;
-                }
+            Some(oe) if oe.size != ne.size || oe.mtime != ne.mtime => {
+                events.push(Event::Modified(p.clone()));
             }
-            state.insert(name, 2);
-            order.push(name.to_string());
-            Ok(())
+            _ => {}
         }
-
-        for name in self.components.keys() {
-            visit(name, &self.dependencies, &mut state, &mut order)?;
-        }
-        Ok(order)
     }
-
-    /// Initialise every component in dependency order.
-    ///
-    /// Fails fast: if any component fails to init, already-initialised
-    /// components are shut down (reverse order) before the error returns,
-    /// so the registry never reports a half-ready fleet.
-    pub fn init_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut done = 0usize;
-        for name in &order {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.init() {
-                    // Roll back what we started, newest first.
-                    for prev in order[..done].iter().rev() {
-                        if let Some(p) = self.components.get_mut(prev) {
-                            let _ = p.shutdown();
-                        }
-                    }
-                    return Err(e);
-                }
-                done += 1;
-            }
+    for p in old.keys() {
+        if !new.contains_key(p) {
+            events.push(Event::Deleted(p.clone()));
         }
-        Ok(())
     }
+    events.sort_by(|a, b| a.path().cmp(b.path()));
+    events
+}
 
-    /// Shut down every component in reverse dependency order.
-    ///
-    /// Individual shutdown failures are collected and reported as
-    /// [`ComponentError::Unsupported`]; shutdown is best-effort because a
-    /// component may already be partially torn down.
-    pub fn shutdown_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut first_err = None;
-        for name in order.iter().rev() {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.shutdown() {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
+/// Poll `root` every `interval`, invoking `on_event` for each diff.
+///
+/// Returns when `should_stop` yields true (checked each cycle) or on
+/// I/O error of the root path. `on_event` receives events in batches.
+pub fn watch<F, S>(
+    root: &Path,
+    opts: &WatchOpts,
+    interval: Duration,
+    mut on_event: F,
+    mut should_stop: S,
+) -> io::Result<()>
+where
+    F: FnMut(&[Event]),
+    S: FnMut() -> bool,
+{
+    let mut prev = snapshot(root, opts)?;
+    loop {
+        std::thread::sleep(interval);
+        if should_stop() {
+            return Ok(());
+        }
+        let cur = match snapshot(root, opts) {
+            Ok(s) => s,
+            Err(_) => continue, // root temporarily unavailable
+        };
+        let events = diff(&prev, &cur);
+        prev = cur;
+        if !events.is_empty() {
+            on_event(&events);
+        }
+    }
+}
+
+/// Serialize events as JSON Lines (one object per line).
+pub fn events_jsonl(events: &[Event]) -> String {
+    let mut out = String::new();
+    for e in events {
+        let path = json_str(&e.path().display().to_string());
+        match e {
+            Event::Created(_) => {
+                out.push_str(&format!("{{\"event\":\"created\",\"path\":{path}}}\n"))
             }
+            Event::Modified(_) => {
+                out.push_str(&format!("{{\"event\":\"modified\",\"path\":{path}}}\n"))
+            }
+            Event::Deleted(_) => {
+                out.push_str(&format!("{{\"event\":\"deleted\",\"path\":{path}}}\n"))
+            }
+            Event::TypeChanged(_, a, b) => out.push_str(&format!(
+                "{{\"event\":\"typechanged\",\"path\":{path},\"from\":\"{}\",\"to\":\"{}\"}}\n",
+                kind_name(*a),
+                kind_name(*b)
+            )),
         }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
+    }
+    out
+}
+
+fn json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
         }
+    }
+    out.push('"');
+    out
+}
+
+fn kind_name(k: Kind) -> &'static str {
+    match k {
+        Kind::File => "file",
+        Kind::Dir => "dir",
+        Kind::Symlink => "symlink",
+        Kind::Other => "other",
+    }
+}
+
+/// Human-readable single-line event.
+pub fn format_event(e: &Event) -> String {
+    match e {
+        Event::Created(p) => format!("CREATED {}", p.display()),
+        Event::Modified(p) => format!("MODIFIED {}", p.display()),
+        Event::Deleted(p) => format!("DELETED {}", p.display()),
+        Event::TypeChanged(p, a, b) => format!(
+            "TYPECHANGED {} ({} -> {})",
+            p.display(),
+            kind_name(*a),
+            kind_name(*b)
+        ),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    // Arrange-Act-Assert
-    #[test]
-    fn init_marks_component_ready() {
-        // Arrange
-        let mut c = Component::new();
-        assert!(!c.is_ready());
+    static N: AtomicUsize = AtomicUsize::new(0);
 
-        // Act
-        c.init().unwrap();
-
-        // Assert
-        assert!(c.is_ready());
+    fn tmpdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "pathmon-test-{}-{}-{}",
+            std::process::id(),
+            tag,
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&d).unwrap();
+        d
     }
 
     #[test]
-    fn run_requires_init() {
-        // Arrange
-        let c = Component::new();
+    fn snapshot_captures_tree() {
+        let d = tmpdir("snap");
+        fs::write(d.join("a.txt"), b"hello").unwrap();
+        fs::create_dir(d.join("sub")).unwrap();
+        fs::write(d.join("sub/b.txt"), b"world!").unwrap();
 
-        // Act
-        let res = c.run();
-
-        // Assert
-        assert!(res.is_err());
+        let opts = WatchOpts::default();
+        let s = snapshot(&d, &opts).unwrap();
+        // root + a.txt + sub + sub/b.txt = 4
+        assert_eq!(s.len(), 4);
+        assert_eq!(s[&d.join("a.txt")].size, 5);
+        assert_eq!(s[&d.join("sub")].kind, Kind::Dir);
+        fs::remove_dir_all(&d).ok();
     }
 
     #[test]
-    fn shutdown_resets_readiness() {
-        // Arrange
-        let mut c = Component::new();
-        c.init().unwrap();
-        assert!(c.is_ready());
-
-        // Act
-        c.shutdown().unwrap();
-
-        // Assert
-        assert!(!c.is_ready());
-        assert!(c.run().is_err());
-    }
-
-    // Polymorphism: any ComponentLifecycle can be driven through the trait.
-    #[test]
-    fn lifecycle_works_through_trait_object() {
-        // Arrange
-        let mut c: Box<dyn ComponentLifecycle> = Box::new(Component::new());
-
-        // Act + Assert
-        assert!(!c.is_ready());
-        c.init().unwrap();
-        assert!(c.is_ready());
-        c.run().unwrap();
-        c.shutdown().unwrap();
-        assert!(!c.is_ready());
-    }
-
-    // ── ComponentRegistry ────────────────────────────────────────────────────
-
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    /// Test double that records lifecycle calls into a shared log.
-    struct RecordingComponent {
-        log: Rc<RefCell<Vec<String>>>,
-        tag: &'static str,
-        fail_init: bool,
-    }
-
-    impl RecordingComponent {
-        fn new(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self { log: log.clone(), tag, fail_init: false }
-        }
-        fn failing(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self { log: log.clone(), tag, fail_init: true }
-        }
-    }
-
-    impl ComponentLifecycle for RecordingComponent {
-        fn init(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("init:{}", self.tag));
-            if self.fail_init {
-                return Err(ComponentError::Unsupported("forced init failure"));
-            }
-            Ok(())
-        }
-        fn run(&self) -> ComponentResult<()> {
-            Ok(())
-        }
-        fn shutdown(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("shutdown:{}", self.tag));
-            Ok(())
-        }
-        fn is_ready(&self) -> bool {
-            true
-        }
+    fn snapshot_non_recursive() {
+        let d = tmpdir("norec");
+        fs::create_dir(d.join("sub")).unwrap();
+        fs::write(d.join("sub/b.txt"), b"x").unwrap();
+        let opts = WatchOpts {
+            recursive: false,
+            ..Default::default()
+        };
+        let s = snapshot(&d, &opts).unwrap();
+        assert_eq!(s.len(), 2); // root + sub
+        fs::remove_dir_all(&d).ok();
     }
 
     #[test]
-    fn registry_inits_in_dependency_order() {
-        // Arrange — consumer registered BEFORE its dependency to prove
-        // ordering comes from declarations, not registration sequence.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("consumer", &["provider"], RecordingComponent::new("consumer", &log)).unwrap();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log)).unwrap();
+    fn diff_detects_all_event_kinds() {
+        let d = tmpdir("diff");
+        fs::write(d.join("keep.txt"), b"same").unwrap();
+        fs::write(d.join("mod.txt"), b"v1").unwrap();
+        fs::write(d.join("del.txt"), b"gone").unwrap();
+        let opts = WatchOpts::default();
+        let old = snapshot(&d, &opts).unwrap();
 
-        // Act
-        reg.init_all().unwrap();
+        fs::write(d.join("mod.txt"), b"v2-longer").unwrap();
+        fs::remove_file(d.join("del.txt")).unwrap();
+        fs::write(d.join("new.txt"), b"new").unwrap();
+        fs::remove_file(d.join("keep.txt")).unwrap();
+        fs::create_dir(d.join("keep.txt")).unwrap(); // type change
 
-        // Assert
-        assert_eq!(
-            *log.borrow(),
-            vec!["init:provider".to_string(), "init:consumer".to_string()]
-        );
+        let new = snapshot(&d, &opts).unwrap();
+        let ev = diff(&old, &new);
+        let kinds: Vec<&str> = ev.iter().map(|e| e.kind_str()).collect();
+        assert!(kinds.contains(&"created"));
+        assert!(kinds.contains(&"modified"));
+        assert!(kinds.contains(&"deleted"));
+        assert!(kinds.contains(&"typechanged"));
+        fs::remove_dir_all(&d).ok();
     }
 
     #[test]
-    fn registry_shutdown_runs_in_reverse_order() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("a", &[], RecordingComponent::new("a", &log)).unwrap();
-        reg.register("b", &["a"], RecordingComponent::new("b", &log)).unwrap();
-        reg.init_all().unwrap();
-        log.borrow_mut().clear();
-
-        // Act
-        reg.shutdown_all().unwrap();
-
-        // Assert — b depends on a, so b shuts down first
-        assert_eq!(
-            *log.borrow(),
-            vec!["shutdown:b".to_string(), "shutdown:a".to_string()]
-        );
+    fn symlink_not_followed() {
+        let d = tmpdir("sym");
+        fs::write(d.join("target.txt"), b"data").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(d.join("target.txt"), d.join("link")).unwrap();
+        let s = snapshot(&d, &WatchOpts::default()).unwrap();
+        assert_eq!(s[&d.join("link")].kind, Kind::Symlink);
+        assert_eq!(s.len(), 3); // root, target, link — no target's children dup
+        fs::remove_dir_all(&d).ok();
     }
 
     #[test]
-    fn registry_rejects_missing_dependency() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("app", &["ghost"], RecordingComponent::new("app", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::MissingDependency { .. })));
+    fn excludes_and_hidden() {
+        let d = tmpdir("excl");
+        fs::write(d.join(".hidden"), b"h").unwrap();
+        fs::write(d.join("skipme.tmp"), b"s").unwrap();
+        fs::write(d.join("keep.txt"), b"k").unwrap();
+        let opts = WatchOpts {
+            skip_hidden: true,
+            excludes: vec![".tmp".into()],
+            ..Default::default()
+        };
+        let s = snapshot(&d, &opts).unwrap();
+        assert_eq!(s.len(), 2); // root + keep.txt
+        fs::remove_dir_all(&d).ok();
     }
 
     #[test]
-    fn registry_rejects_dependency_cycle() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("x", &["y"], RecordingComponent::new("x", &log)).unwrap();
-        reg.register("y", &["x"], RecordingComponent::new("y", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::DependencyCycle(_))));
+    fn watch_emits_events() {
+        let d = tmpdir("watch");
+        let opts = WatchOpts::default();
+        let d2 = d.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            fs::write(d2.join("appeared.txt"), b"x").unwrap();
+        });
+        let mut got = Vec::new();
+        let mut ticks = 0;
+        watch(
+            &d,
+            &opts,
+            Duration::from_millis(20),
+            |ev| got.extend(ev.iter().cloned()),
+            || {
+                ticks += 1;
+                ticks > 8
+            },
+        )
+        .unwrap();
+        handle.join().unwrap();
+        assert!(got
+            .iter()
+            .any(|e| e.kind_str() == "created" && e.path().ends_with("appeared.txt")));
+        fs::remove_dir_all(&d).ok();
     }
 
     #[test]
-    fn registry_rejects_duplicate_names() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("dup", &[], RecordingComponent::new("dup", &log)).unwrap();
-
-        // Act
-        let res = reg.register("dup", &[], RecordingComponent::new("dup2", &log));
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::Duplicate(_))));
-    }
-
-    #[test]
-    fn registry_rolls_back_partial_init_on_failure() {
-        // Arrange — provider inits fine, consumer fails: provider must be
-        // shut down so the fleet is not left half-ready.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log)).unwrap();
-        reg.register("consumer", &["provider"], RecordingComponent::failing("consumer", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(res.is_err());
-        assert_eq!(
-            *log.borrow(),
-            vec![
-                "init:provider".to_string(),
-                "init:consumer".to_string(),
-                "shutdown:provider".to_string(),
-            ]
-        );
+    fn jsonl_and_format() {
+        let d = PathBuf::from("/tmp/x");
+        let evs = vec![
+            Event::Created(d.join("a")),
+            Event::Deleted(d.join("b")),
+            Event::TypeChanged(d.join("c"), Kind::File, Kind::Dir),
+        ];
+        let j = events_jsonl(&evs);
+        assert_eq!(j.lines().count(), 3);
+        assert!(j.contains("\"event\":\"created\""));
+        assert!(format_event(&evs[0]).starts_with("CREATED"));
     }
 }
