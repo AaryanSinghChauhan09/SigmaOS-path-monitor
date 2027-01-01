@@ -89,7 +89,7 @@ Section: utils
 Priority: optional
 Depends: libc6
 Description: SigmaOS component: path-monitor
- SigmaOS component: path-monitor
+ SigmaOS component: SigmaOS component: path-monitor
 CTL
 
 PKG_DESC="$(sed -n 's/^Description: //p' "${STAGE}/DEBIAN/control" | head -1)"
