@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! sigmaos-path-monitor — filesystem change monitor CLI.
 
 use std::path::PathBuf;
