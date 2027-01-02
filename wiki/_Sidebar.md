@@ -1,6 +1,7 @@
 ## SigmaOS-path-monitor
 
 - [Home](Home.md)
+- [Development-Plan](Development-Plan.md) — SigmaOS-path-monitor — Development Plan
 - [path-monitor_Wiki](path-monitor_Wiki.md) — SigmaOS-path-monitor Component Wiki
 
 ## Fleet
